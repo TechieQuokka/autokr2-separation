@@ -1,0 +1,24 @@
+# Audio Processing Libraries
+librosa>=0.10.1
+numpy>=1.24.3
+scipy>=1.11.4
+soundfile>=0.12.1
+
+# Configuration & Validation
+pydantic>=2.5.0
+
+# Source Separation Models
+demucs>=4.0.0              # Demucs HT model
+torch>=2.0.0               # PyTorch (required by demucs)
+torchaudio>=2.0.0          # Audio processing
+
+# Optional: ONNX Runtime (for alternative MDX-Net implementation)
+# onnxruntime>=1.16.0
+# onnxruntime-gpu>=1.16.0  # GPU version
+
+# Testing
+pytest>=7.4.3
+pytest-cov>=4.1.0
+
+# Visualization (optional)
+matplotlib>=3.8.0
