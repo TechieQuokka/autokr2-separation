@@ -81,6 +81,37 @@ class EnsembleConfig(BaseModel):
         return v
 
 
+class ChunkingConfig(BaseModel):
+    """Configuration for audio chunking (long file processing)."""
+    enabled: bool = Field(True, description="Enable automatic chunking for long files")
+    chunk_duration: float = Field(1800.0, gt=0, description="Chunk size in seconds (default: 30 min)")
+    overlap_duration: float = Field(10.0, ge=0, description="Overlap between chunks in seconds")
+    crossfade_duration: float = Field(5.0, ge=0, description="Crossfade duration in seconds")
+    min_duration: float = Field(1800.0, gt=0, description="Minimum duration to trigger chunking")
+
+    @field_validator('crossfade_duration')
+    @classmethod
+    def validate_crossfade(cls, v, info):
+        """Ensure crossfade is within overlap duration."""
+        overlap = info.data.get('overlap_duration', 10.0)
+        if v > overlap:
+            raise ValueError(
+                f"crossfade_duration ({v}s) must be <= overlap_duration ({overlap}s)"
+            )
+        return v
+
+    @field_validator('overlap_duration')
+    @classmethod
+    def validate_overlap(cls, v, info):
+        """Ensure overlap is reasonable relative to chunk size."""
+        chunk_duration = info.data.get('chunk_duration', 1800.0)
+        if v >= chunk_duration / 2:
+            raise ValueError(
+                f"overlap_duration ({v}s) must be < chunk_duration/2 ({chunk_duration/2}s)"
+            )
+        return v
+
+
 class SeparationConfig(BaseModel):
     """Main configuration for source separation."""
     # Model configurations
@@ -103,6 +134,12 @@ class SeparationConfig(BaseModel):
     ensemble: EnsembleConfig = Field(
         default_factory=EnsembleConfig,
         description="Ensemble blending configuration"
+    )
+
+    # Chunking configuration
+    chunking: ChunkingConfig = Field(
+        default_factory=ChunkingConfig,
+        description="Audio chunking configuration for long files"
     )
 
     # Audio processing

@@ -26,6 +26,11 @@ from config.separation_config import (
 )
 from utils.audio_io import load_audio, save_audio
 from utils.logging_config import setup_logging
+from utils.audio_chunking import (
+    split_audio_into_chunks,
+    merge_chunks_with_crossfade,
+    get_chunk_info
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +101,8 @@ class SourceSeparator:
         """
         Separate vocals from audio file.
 
+        Automatically chunks long audio files to prevent OOM errors.
+
         Args:
             input_path: Path to input audio file
             output_path: Path to save vocals (optional)
@@ -108,13 +115,36 @@ class SourceSeparator:
         print(f"\nLoading audio: {input_path}")
         audio, sr = load_audio(str(input_path), sr=self.config.sample_rate)
 
-        # Run separation
-        print("\nRunning source separation...")
-        result = self.ensemble.separate_with_result(
-            audio=audio,
-            sr=sr,
-            save_intermediate=save_intermediate or self.config.save_intermediate
+        # Get audio duration
+        if audio.ndim == 1:
+            audio_duration = len(audio) / sr
+        else:
+            audio_duration = audio.shape[1] / sr
+
+        # Check if chunking is needed
+        chunk_info = get_chunk_info(
+            audio_duration=audio_duration,
+            chunk_duration=self.config.chunking.chunk_duration,
+            overlap_duration=self.config.chunking.overlap_duration,
+            min_chunk_duration=self.config.chunking.min_duration
         )
+
+        # Process audio (with or without chunking)
+        if self.config.chunking.enabled and chunk_info['will_chunk']:
+            logger.info(f"Audio duration ({audio_duration:.1f}s) exceeds threshold - using chunked processing")
+            result = self._separate_with_chunking(
+                audio=audio,
+                sr=sr,
+                save_intermediate=save_intermediate or self.config.save_intermediate,
+                chunk_info=chunk_info
+            )
+        else:
+            logger.info("Processing audio without chunking")
+            result = self._separate_single(
+                audio=audio,
+                sr=sr,
+                save_intermediate=save_intermediate or self.config.save_intermediate
+            )
 
         # Print summary
         result.print_summary()
@@ -127,6 +157,136 @@ class SourceSeparator:
                 input_path=str(input_path)
             )
 
+        return result
+
+    def _separate_single(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        save_intermediate: bool = False
+    ) -> SeparationResult:
+        """
+        Separate vocals from single audio chunk (no chunking).
+
+        Args:
+            audio: Input audio
+            sr: Sample rate
+            save_intermediate: Whether to save intermediate results
+
+        Returns:
+            SeparationResult object
+        """
+        print("\nRunning source separation...")
+        return self.ensemble.separate_with_result(
+            audio=audio,
+            sr=sr,
+            save_intermediate=save_intermediate
+        )
+
+    def _separate_with_chunking(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        save_intermediate: bool = False,
+        chunk_info: dict = None
+    ) -> SeparationResult:
+        """
+        Separate vocals using chunked processing for long audio.
+
+        Memory-efficient incremental merge: chunks are processed and merged
+        immediately instead of accumulating in memory.
+
+        Args:
+            audio: Input audio
+            sr: Sample rate
+            save_intermediate: Whether to save intermediate results
+            chunk_info: Chunking information from get_chunk_info()
+
+        Returns:
+            SeparationResult object with merged results
+        """
+        import time
+        import gc
+
+        num_chunks = chunk_info['num_chunks']
+        print(f"\n📊 Chunked Processing: {num_chunks} chunks (memory-efficient)")
+        print(f"   Chunk size: {self.config.chunking.chunk_duration/60:.1f} minutes")
+        print(f"   Overlap: {self.config.chunking.overlap_duration}s")
+        print(f"   Crossfade: {self.config.chunking.crossfade_duration}s (cosine-squared)")
+        print(f"   Strategy: Incremental merge (low memory usage) ✅\n")
+
+        start_time = time.time()
+
+        # Split audio into chunks
+        chunks = split_audio_into_chunks(
+            audio=audio,
+            sr=sr,
+            chunk_duration=self.config.chunking.chunk_duration,
+            overlap_duration=self.config.chunking.overlap_duration,
+            min_chunk_duration=self.config.chunking.min_duration
+        )
+
+        # Import incremental merge function
+        from utils.audio_chunking import append_chunk_with_crossfade
+
+        # Incremental processing and merging
+        merged_vocals = None
+
+        for i, (chunk_audio, start_time_chunk, end_time_chunk) in enumerate(chunks):
+            chunk_num = i + 1
+
+            print(f"🔄 Processing chunk {chunk_num}/{num_chunks} ({start_time_chunk/60:.1f}-{end_time_chunk/60:.1f} min)")
+
+            # Separate this chunk
+            chunk_result = self.ensemble.separate_with_result(
+                audio=chunk_audio,
+                sr=sr,
+                save_intermediate=False  # Don't save intermediate for chunks
+            )
+
+            # Extract vocals
+            chunk_vocals = chunk_result.vocals
+
+            if i == 0:
+                # First chunk: initialize merged output
+                merged_vocals = chunk_vocals.copy()
+                print(f"   ✓ Initialized merge buffer: {merged_vocals.shape}")
+            else:
+                # Subsequent chunks: incremental merge with crossfade
+                print(f"   🔀 Merging with crossfade...")
+                merged_vocals = append_chunk_with_crossfade(
+                    merged_audio=merged_vocals,
+                    new_chunk=chunk_vocals,
+                    sr=sr,
+                    crossfade_duration=self.config.chunking.crossfade_duration
+                )
+                print(f"   ✓ Merged size: {merged_vocals.shape}")
+
+            # Cleanup: delete intermediate results immediately
+            del chunk_audio, chunk_result, chunk_vocals
+
+            # Force garbage collection periodically (every 2 chunks)
+            if chunk_num % 2 == 0:
+                gc.collect()
+                print(f"   🧹 Memory cleaned")
+
+            print(f"✓ Chunk {chunk_num}/{num_chunks} completed\n")
+
+        processing_time = time.time() - start_time
+
+        # Create final result
+        result = SeparationResult(
+            vocals=merged_vocals,
+            accompaniment=None,  # Not available in chunked mode
+            sample_rate=sr,
+            mdx_vocals=None,
+            demucs_vocals=None,
+            mdx_ratio_used=self.config.ensemble.mdx_ratio,
+            demucs_ratio_used=self.config.ensemble.demucs_ratio,
+            processing_time=processing_time
+        )
+
+        print(f"✅ Incremental chunked separation complete: {processing_time:.1f}s")
         return result
 
     @classmethod

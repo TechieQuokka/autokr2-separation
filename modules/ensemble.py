@@ -85,6 +85,8 @@ class VocalEnsemble:
         """
         Separate vocals using ensemble of models.
 
+        Memory-efficient: Intermediate results are deleted immediately if not needed.
+
         Args:
             audio: Input audio
             sr: Sample rate
@@ -97,33 +99,57 @@ class VocalEnsemble:
         Raises:
             RuntimeError: If GPU memory is insufficient
         """
+        import gc
         start_time = time.time()
 
         # Check GPU memory before processing
         self._check_gpu_memory()
 
         try:
-            # Run MDX-Net separation
-            logger.info("Running MDX-Net separation...")
-            print("Running MDX-Net separation...")
-            mdx_vocals, mdx_acc = self.mdx_model.separate(audio, sr)
+            # Run MDX-Net separation only if ratio > 0
+            if self.config.mdx_ratio > 0:
+                logger.info("Running MDX-Net separation...")
+                print("Running MDX-Net separation...")
+                mdx_vocals, mdx_acc = self.mdx_model.separate(audio, sr)
 
-            # Clear cache between models
-            self._clear_gpu_cache()
+                # Clear cache between models
+                self._clear_gpu_cache()
 
-            # Run Demucs separation
-            logger.info("Running Demucs separation...")
-            print("Running Demucs separation...")
-            demucs_vocals, demucs_acc = self.demucs_model.separate(audio, sr)
+                # Delete accompaniment immediately if not needed
+                if not return_intermediate:
+                    del mdx_acc
+                    gc.collect()
+            else:
+                logger.info("Skipping MDX-Net separation (ratio = 0.0)")
+                print("⏭️  Skipping MDX-Net separation (ratio = 0.0)")
+                mdx_vocals = np.zeros_like(audio)
+                mdx_acc = np.zeros_like(audio) if return_intermediate else None
 
-            # Clear cache after processing
-            self._clear_gpu_cache()
+            # Run Demucs separation only if ratio > 0
+            if self.config.demucs_ratio > 0:
+                logger.info("Running Demucs separation...")
+                print("Running Demucs separation...")
+                demucs_vocals, demucs_acc = self.demucs_model.separate(audio, sr)
+
+                # Clear cache after processing
+                self._clear_gpu_cache()
+
+                # Delete accompaniment immediately if not needed
+                if not return_intermediate:
+                    del demucs_acc
+                    gc.collect()
+            else:
+                logger.info("Skipping Demucs separation (ratio = 0.0)")
+                print("⏭️  Skipping Demucs separation (ratio = 0.0)")
+                demucs_vocals = np.zeros_like(audio)
+                demucs_acc = np.zeros_like(audio) if return_intermediate else None
 
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
                 error_msg = (
-                    f"GPU out of memory during separation. "
-                    f"Try reducing audio length or use --device cpu"
+                    f"❌ GPU out of memory during separation!\n"
+                    f"   Try: python modules/source_separator.py --device cpu\n"
+                    f"   Or reduce chunk size in config"
                 )
                 logger.error(error_msg)
                 raise RuntimeError(error_msg) from e
@@ -144,11 +170,18 @@ class VocalEnsemble:
             smoothness=self.config.blend_smoothness
         )
 
+        # Cleanup intermediate vocals if not needed
+        if not return_intermediate:
+            del mdx_vocals, demucs_vocals
+            gc.collect()
+
         # Optionally blend accompaniments
-        final_acc = (
-            mdx_acc * self.config.mdx_ratio +
-            demucs_acc * self.config.demucs_ratio
-        )
+        final_acc = None
+        if return_intermediate:
+            final_acc = (
+                mdx_acc * self.config.mdx_ratio +
+                demucs_acc * self.config.demucs_ratio
+            )
 
         processing_time = time.time() - start_time
         logger.info(f"Separation completed in {processing_time:.2f}s")
